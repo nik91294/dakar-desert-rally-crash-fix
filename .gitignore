@@ -1,0 +1,7 @@
+dwmapi.dll
+dakar_uaf_guard.log
+src/thunks.S
+src/dwmapi.def
+src/names_generated.inc
+*.o
+*.exe
