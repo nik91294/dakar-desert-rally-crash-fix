@@ -14,12 +14,15 @@ are modified, decompiled, or redistributed — this only reads public Windows
 API information and the shipped symbol names to build a small companion DLL.
 Use at your own risk; see [Disclaimer](#disclaimer).
 
-## The bug
+## The bugs
 
-Symbolicating the game's minidumps (`%LOCALAPPDATA%\Dakar2Game\Saved\Crashes\*\UE4Minidump.dmp`)
-against `Dakar2Game-Win64-Shipping.pdb` shows a consistent pattern: a **use-after-free**
-in the D3D12 renderer backend, in the code that resolves a texture handle while
-processing a GPU resource-barrier transition:
+Symbolicating the game's crash dumps (both the automatic
+`%LOCALAPPDATA%\Dakar2Game\Saved\Crashes\*\UE4Minidump.dmp` reports and a
+manual full-process dump taken during a freeze) against
+`Dakar2Game-Win64-Shipping.pdb` reveals **two separate, unrelated bugs** in
+the shipped D3D12 renderer backend:
+
+**Bug 1 — dangling-texture use-after-free** (the more common "Fatal Error" crash):
 
 ```
 FRHICommandListExecutor::ExecuteInner_DoExecute
@@ -31,14 +34,38 @@ FRHICommandListExecutor::ExecuteInner_DoExecute
                                                             heap memory
 ```
 
-The crash is an `EXCEPTION_ACCESS_VIOLATION` of the "execute" kind — the CPU
-tries to run code at an address that turns out to be freed heap memory, not
-a real function. This confirms a stale/dangling engine object is being used
-after it was already destroyed. It's a bug in the shipped game binary, not a
-driver or overlay problem (both were ruled out during investigation — see
-[NOTES.md](NOTES.md) for the full trail, including two dead ends: RTSS/RivaTuner
-was *not* the cause, and forcing `-dx11` doesn't work because this build wasn't
-cooked with D3D11 shaders).
+An `EXCEPTION_ACCESS_VIOLATION` of the "execute" kind — the CPU tries to run
+code at an address that turns out to be freed heap memory, not a real
+function. Confirms a stale/dangling engine object being used after it was
+already destroyed.
+
+**Bug 2 — residency-manager linked-list corruption** (causes what looks like
+a total freeze, not a crash dialog):
+
+```
+FD3D12CommandListManager::ExecuteAndIncrementFence
+ -> D3DX12Residency::ResidencyManager::ExecuteCommandLists
+  -> ResidencyManagerInternal::ExecuteSubset -> ProcessPagingWork
+   -> LRUCache::ObjectReferenced -> RemoveEntryList        <-- writes through
+                                                                 a corrupted
+                                                                 "next" pointer
+                                                                 in a doubly-
+                                                                 linked list
+```
+
+This one is a `write`-type access violation during a completely normal
+per-frame GPU command submit. Unreal's own exception handler catches it and
+blocks the whole process waiting on the external `CrashReportClient.exe`
+helper to finish — which can look exactly like the game hanging/freezing
+rather than crashing, especially if that helper's dialog ends up hidden
+behind the game window.
+
+Both are bugs in the shipped game binary, not a driver or overlay problem
+(both were ruled out during investigation — see [NOTES.md](NOTES.md) for the
+full trail, including dead ends: RTSS/RivaTuner was *not* the cause, forcing
+`-dx11` doesn't work because this build wasn't cooked with D3D11 shaders, and
+Bug 2 is not exclusive to shutdown as initially assumed — it's been observed
+mid-session too).
 
 ## The fix
 
@@ -54,30 +81,32 @@ only worked around. This DLL:
    runtime (not copied — copying it elsewhere breaks its own dependency
    resolution). Ordinal numbers are preserved exactly, since some code
    imports DWM functions by ordinal rather than by name.
-3. **Installs a Vectored Exception Handler** that watches for the exact
-   fault signature above (execute-type access violation, at an address
-   outside any loaded module, originating from inside the RHI command
-   executor). When it matches, it uses `RtlVirtualUnwind` to cleanly unwind
-   the stack back to the RHI command loop's dispatch point and continues to
-   the next command — skipping only the one GPU command that would have
-   crashed, instead of killing the whole process.
+3. **Installs a Vectored Exception Handler** with two independent recovery
+   paths:
+   - **Bug 1**: on the confirmed fault signature (execute-type AV, address
+     outside any loaded module, originating inside the RHI command
+     executor), uses `RtlVirtualUnwind` to cleanly unwind back to the RHI
+     command loop's dispatch point and continue to the next command —
+     skipping only the one GPU command that would have crashed.
+   - **Bug 2**: on a write-type AV at the exact instruction address of the
+     confirmed corrupted linked-list write, skips forward past the ~11
+     instructions doing the (corrupted) relink and resumes at the loop's
+     continuation check — no stack unwinding needed, since the loop's
+     bookkeeping is already updated before the faulting code runs.
 
 No bytes of the game's own executable or `.pak` files are ever touched.
 Removing `dwmapi.dll` fully reverts to stock behavior.
 
 ## What this does and doesn't fix
 
-- ✅ Covers the use-after-free described above, in whichever RHI command it
-  surfaces from (confirmed across several different call sites during
-  testing).
-- ❌ Does **not** cover a separate, unrelated crash in the D3D12 residency
-  manager (`D3DX12Residency::...::LRUCache::Remove`) that can occur during
-  final process shutdown/teardown. This one only happens as the game is
-  closing (after any save is already written), so it costs you nothing but
-  an extra crash dialog on exit.
-- ❌ Does not fix crashes unrelated to this specific bug (corrupted
+- ✅ Covers both confirmed bugs above, including the mid-session freeze.
+- ❌ Does not fix crashes unrelated to these two specific bugs (corrupted
   installs, GPU driver issues, etc.). Run Epic Games Launcher's "Verify"
   and keep your GPU driver current regardless.
+- ⚠️ Both recoveries are damage control, not a real fix — the underlying
+  corruption that causes them isn't addressed, just its visible symptom at
+  one specific point. In rare cases you may see a very minor visual glitch
+  (a texture/shadow not updating for one frame) where a recovery fires.
 
 ## Build
 
@@ -116,8 +145,9 @@ A log file appears next to the game executable:
 `Dakar2Game\Binaries\Win64\dakar_uaf_guard.log`
 
 ```
-dakar_uaf_guard v2 attached; forwarding init missing=0/44     <- confirms it loaded correctly
-Recovered UAF #1: skipped faulting RHI command (fault @...)   <- a crash was caught and avoided
+dakar_uaf_guard v2 attached; forwarding init missing=0/44           <- confirms it loaded correctly
+Recovered UAF #1: skipped faulting RHI command (fault @...)         <- Bug 1 caught and avoided
+Recovered residency-LRU write-AV #1: skipped corrupted LRU touch    <- Bug 2 caught and avoided
 ```
 
 If you see `missing=N/44` with `N > 0`, something in your specific game

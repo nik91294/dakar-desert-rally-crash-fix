@@ -81,3 +81,50 @@ Confirmed independent of GPU driver, RTSS, and DLSS settings.
 
 Validated through a ~2 hour real play session with multiple confirmed
 recoveries logged and no crash.
+
+## Bug 2: the freeze-not-a-crash
+
+Even with Bug 1 guarded, a later session "stopped responding" with no crash
+dialog at all. A full-process dump (Task Manager -> Details -> Create dump
+file) loaded in cdb and inspected with `~*kb` (all thread stacks) showed the
+RHIThread sitting inside `ntdll!KiUserExceptionDispatch`, mid-dispatch of an
+**unrelated** access violation in `D3DX12Residency::Internal::RemoveEntryList`
+(inlined into `LRUCache::ObjectReferenced`, inlined into `ProcessPagingWork`),
+called from a completely normal per-frame `RHISubmitCommandsHint`. Above that
+on the same thread's stack: `ReportCrash` -> `FCrashReportingThread::WaitUntilCrashIsHandled`,
+blocked forever on `WaitForSingleObject`. Every other thread was just waiting
+on task-graph completion that would never come because the RHIThread was
+stuck. So this wasn't really a hang: it was a *second, separate* crash whose
+report dialog likely ended up hidden, and Unreal's crash handler blocking the
+whole process while it waits for that dialog is what looked like a freeze.
+
+This corrects an earlier assumption in this project: a *different* residency-manager
+crash (`EndTrackingObject`/`LRUCache::Remove`, during `FD3D12Heap` teardown)
+was seen only at process shutdown, and it was wrongly generalized to "this
+subsystem only misbehaves at shutdown." Bug 2 above proves that's false —
+the same LRU-list corruption pattern also hits mid-session.
+
+Precise crash site, found via `.fnent`/disassembly (careful: `ln <sym>+0x170`-style
+symbol-relative lookups resolve correctly across compiler-generated code
+splits; hand-computing "base address + hex offset" does not, and will point
+at the wrong function -- learned the hard way mid-investigation):
+
+```asm
+mov rcx, [rdx+8]      ; rcx = node->next
+mov rax, [rdx]        ; rax = node->prev
+mov [rcx], rax         ; node->next->prev = node->prev   <-- CRASHES (rcx corrupted)
+... 8 more instructions completing the unlink+relink ...
+mov rcx, [r8+8]        ; loop-continuation check -- safe resume point
+cmp ebp, [rcx+14h]
+jl  <loop top>
+```
+
+The loop's bookkeeping (`ebp`, the output-array index, the iterator) is all
+updated *before* this relink code runs, so recovery doesn't need stack
+unwinding at all -- just move `Rip` forward past the ~11 faulting
+instructions to the continuation check. Because this is a `write`-type fault
+(not `execute`-type like Bug 1), the "fault address isn't in any loaded
+module" heuristic used for Bug 1 doesn't discriminate here (legitimate list
+writes also target heap memory outside any module) -- so this guard instead
+matches on the *exact instruction address* of the known-bad write, which is
+actually a tighter, lower-false-positive check than Bug 1's.

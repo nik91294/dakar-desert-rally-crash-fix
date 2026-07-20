@@ -142,7 +142,25 @@ static volatile LONG g_recoveryCount = 0;
 // that faulted. The dispatched Execute is void, so no return value is needed.
 static const DWORD kExecutorDispatchReturnRVA = 0x2C0DFCB;
 
+// Second, independent bug: a write-type access violation inside
+// D3DX12Residency::Internal::ResidencyManagerInternal::ProcessPagingWork, in
+// an inlined LRU-list "touch" (move-to-head) operation -- a doubly-linked
+// list unlink+relink where the node's `next` pointer is corrupted. Confirmed
+// via a full-process hang dump: the game didn't visibly crash, it hit this
+// AV during a normal per-frame GPU command submit, and froze waiting on
+// Unreal's own crash-report handshake (every other thread just piles up
+// waiting on the one that's stuck). Unlike the texture UAF above, this
+// doesn't need stack unwinding -- the crash sits inside a simple loop whose
+// bookkeeping (element count, output array index) is already updated before
+// the faulting relink code runs, so recovery is just: skip the ~11
+// instructions that do the (corrupted) relink and resume at the loop's
+// continuation check. Both RVAs were confirmed via disassembly of this exact
+// shipping build (see NOTES.md).
+static const DWORD kResidencyTouchCrashRVA  = 0x1FD2B70;
+static const DWORD kResidencyTouchResumeRVA = 0x1FD2B94;
+
 static DWORD64 g_mainBase = 0;
+static volatile LONG g_residencyRecoveryCount = 0;
 
 static LONG WINAPI VectoredHandler(EXCEPTION_POINTERS* info)
 {
@@ -151,9 +169,34 @@ static LONG WINAPI VectoredHandler(EXCEPTION_POINTERS* info)
 
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (rec->NumberParameters < 1 || g_mainBase == 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    // --- Bug 2: residency-manager LRU-touch write AV (exact-address match) ---
+    if (rec->ExceptionInformation[0] == 1)  // write-type
+    {
+        DWORD64 faultRVA = reinterpret_cast<DWORD64>(rec->ExceptionAddress) - g_mainBase;
+        if (faultRVA == kResidencyTouchCrashRVA)
+        {
+            ctx->Rip = g_mainBase + kResidencyTouchResumeRVA;
+
+            LONG count = InterlockedIncrement(&g_residencyRecoveryCount);
+            if (count <= 100)
+            {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "Recovered residency-LRU write-AV #%ld: skipped corrupted LRU touch, resumed loop",
+                         count);
+                LogLine(msg);
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    // --- Bug 1: dangling-texture execute AV (unwind-based recovery) ---
     // ExceptionInformation[0] == 8 -> execute-type AV (the confirmed root
     // signature: a call through a dangling vtable pointer into freed memory).
-    if (rec->NumberParameters < 1 || rec->ExceptionInformation[0] != 8)
+    if (rec->ExceptionInformation[0] != 8)
         return EXCEPTION_CONTINUE_SEARCH;
 
     void* faultAddr = rec->ExceptionAddress;
